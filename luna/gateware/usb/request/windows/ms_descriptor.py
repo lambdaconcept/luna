@@ -217,17 +217,20 @@ class GetMicrosoftDescriptorHandlerBlock(Elaboratable):
         # this is required for descriptors length multiple of the maximum packet size.
         # Like this we do not overflow our position and are able to send a ZLP on the next request.
         position_in_stream = Signal(range(descriptor_max_length + 1))
-        bytes_sent = Signal.like(length)
+        # Down-counter of bytes left to send in the current packet; loaded from `length` before sending.
+        bytes_left = Signal.like(length)
 
         # Registers that store descriptor length and data base address.
-        descriptor_length = Signal(16)
+        # Index of the last byte of our descriptor (i.e. its length minus one).
+        descriptor_last = Signal(16)
         descriptor_data_base_address = Signal(rom_read_port.addr.width)
 
         # Track when we're on the first and last packet.
         on_first_packet = position_in_stream == self.start_position
+        # (Both terms are simple comparisons against registers, to keep this off the ROM address path.)
         on_last_packet = \
-            (position_in_stream == (descriptor_length - 1)) | \
-            (bytes_sent + 1 >= length)
+            (position_in_stream == descriptor_last) | \
+            (bytes_left <= 1)
 
         #
         # Core transmit logic.
@@ -238,10 +241,7 @@ class GetMicrosoftDescriptorHandlerBlock(Elaboratable):
             # IDLE -- we're currently waiting to send a descriptor.
             with m.State('IDLE'):
 
-                # Reset our data-sent count...
-                m.d.sync += bytes_sent.eq(0)
-
-                # ... and always prepare to read whatever descriptor type is requested.
+                # Always prepare to read whatever descriptor type is requested.
                 m.d.comb += rom_read_port.addr.eq(index - min_index)
 
                 # Once we have a request to start transmitting...
@@ -274,26 +274,38 @@ class GetMicrosoftDescriptorHandlerBlock(Elaboratable):
             # descriptor pointer.
             with m.State('LOOKUP_DESCRIPTOR'):
 
-                # Point our descriptor at the first word in our descriptor, offset by our current position
-                # in the stream...
-                m.d.comb += rom_read_port.addr.eq((rom_read_port.data + position_in_stream) >> 2)
-
-                # ... and register the position and shape of our descriptor in memory.
+                # Register the position and shape of our descriptor in memory. The first data word is
+                # fetched in FETCH_DESCRIPTOR, from these registers, rather than computing the ROM address
+                # directly from the ROM output.
                 m.d.sync += [
                     descriptor_data_base_address  .eq(rom_element_pointer),
-                    descriptor_length             .eq(rom_element_count),
+                    descriptor_last               .eq(rom_element_count - 1),
                 ]
 
                 # Our current position may point out of bounds in case our descriptor length is a multiple
                 # of the maximum packet size. We must send a ZLP now so the host knows the previous
                 # packet was the end of the descriptor.
                 with m.If(rom_element_count == 0):
-                    m.d.comb += self.stall.eq(1)
-                    m.next = 'IDLE'
-                with m.Elif(position_in_stream >= rom_element_count):
+                    m.next = 'STALL'
+                # Also send a ZLP if the host has already received everything it asked for
+                # (e.g. a request length that is a multiple of the maximum packet size).
+                with m.Elif((position_in_stream >= rom_element_count) | (length == 0)):
                     m.next = 'SEND_ZLP'
                 with m.Else():
-                    m.next = 'SEND_DESCRIPTOR'
+                    m.next = 'FETCH_DESCRIPTOR'
+
+
+            # FETCH_DESCRIPTOR -- point the ROM at the first word we'll send.
+            with m.State('FETCH_DESCRIPTOR'):
+                m.d.comb += rom_read_port.addr.eq(descriptor_data_base_address + (position_in_stream >> 2))
+                m.d.sync += bytes_left.eq(length)
+                m.next = 'SEND_DESCRIPTOR'
+
+
+            # STALL -- the requested descriptor doesn't exist; stall the request.
+            with m.State('STALL'):
+                m.d.comb += self.stall.eq(1)
+                m.next = 'IDLE'
 
 
             # SEND_DESCRIPTOR -- we finally are actively streaming our descriptor; which we'll complete until
@@ -321,17 +333,14 @@ class GetMicrosoftDescriptorHandlerBlock(Elaboratable):
                     with m.If(~on_last_packet):
                         m.d.sync += [
                             position_in_stream  .eq(position_in_stream + 1),
-                            bytes_sent          .eq(bytes_sent + 1),
+                            bytes_left          .eq(bytes_left - 1),
                         ]
                         m.d.comb += rom_read_port.addr.eq(descriptor_data_base_address+(position_in_stream + 1).bit_select(2, position_in_stream.width - 2)),
 
                     # Otherwise, we've finished! Return to IDLE.
                     with m.Else():
                         # Reset some values, might not be really required
-                        m.d.sync += [
-                            descriptor_length             .eq(0),
-                            descriptor_data_base_address  .eq(0)
-                        ]
+                        m.d.sync += descriptor_data_base_address.eq(0)
                         m.next = 'IDLE'
 
             # SEND_ZLP -- we've had an empty descriptor request, or a request that ended on a packet boundary.
