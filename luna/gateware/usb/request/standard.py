@@ -38,14 +38,29 @@ class StandardRequestHandler(ControlRequestHandler):
         Collection of functions that determine if a given packet will be handled by this request handler.
     avoid_blockram: int, optional
         If True, placing data into block RAM will be avoided.
+    ms_os10_descriptors: MicrosoftOS10DescriptorCollection, optional
+        If provided, Microsoft OS 1.0 descriptor requests (vendor requests with ``ms_os10_vendor_code``,
+        index 4 or 5) are answered by this handler, from the same descriptor ROM as the standard
+        descriptors. This is a cheaper alternative to a separate ``MicrosoftOS10RequestHandler``.
+        The matching OS string descriptor (string index 0xEE) must still be part of ``descriptors``.
+    ms_os10_vendor_code: int, optional
+        The vendor request code (bMS_VendorCode) advertised in the OS string descriptor.
 
      """
 
-    def __init__(self, descriptors: DeviceDescriptorCollection, max_packet_size=64, avoid_blockram=None, blacklist: Iterable[Callable[[SetupPacket], Value]] = ()):
+    # Microsoft OS 1.0 descriptors are identified by their request index: 4 (Extended Compat ID)
+    # or 5 (Extended Properties).
+    _MS_OS10_INDEXES = (4, 5)
+
+    def __init__(self, descriptors: DeviceDescriptorCollection, max_packet_size=64, avoid_blockram=None, blacklist: Iterable[Callable[[SetupPacket], Value]] = (),
+                 ms_os10_descriptors=None, ms_os10_vendor_code=0xEE):
         self.descriptors      = descriptors
         self._max_packet_size = max_packet_size
         self._avoid_blockram  = avoid_blockram
         self._blacklist = blacklist
+        self._ms_os10_descriptors = ms_os10_descriptors
+        self._ms_os10_vendor_code = ms_os10_vendor_code
+        self._ms_os10_type        = None
 
         # If we don't have a value for avoiding blockrams; defer to the environment.
         if self._avoid_blockram is None:
@@ -54,11 +69,35 @@ class StandardRequestHandler(ControlRequestHandler):
         super().__init__()
 
     
+    def _descriptor_entries(self):
+        """ Returns a list of (type, index, descriptor) for all descriptors to serve.
+
+        Microsoft OS 1.0 descriptors, if any, are stored under an otherwise unused descriptor type
+        (which a standard GET_DESCRIPTOR request is never allowed to read), with index 0 for the
+        Extended Compat ID descriptor and 1 for the Extended Properties descriptor.
+        """
+        entries = list(self.descriptors)
+
+        if self._ms_os10_descriptors is not None:
+            # Use an unused type that is never requested on its own (INTERFACE, ENDPOINT, ...),
+            # and keep it small, as the descriptor ROM holds one table entry per type number.
+            used_types = {int(type_number) for type_number, _, _ in entries}
+            self._ms_os10_type = next(t for t in (4, 5, *range(8, 15)) if t not in used_types)
+
+            for request_index, descriptor in self._ms_os10_descriptors:
+                if request_index not in self._MS_OS10_INDEXES:
+                    raise ValueError(f"unsupported Microsoft OS 1.0 descriptor index {request_index}")
+                entries.append((self._ms_os10_type, request_index - self._MS_OS10_INDEXES[0], descriptor))
+
+        return entries
+
+
     def get_descriptor_handler_submodule(self):
+        all_descriptors = self._descriptor_entries()
 
         # The distributed handler supports a combination of fixed and runtime descriptors directly...
         if self._avoid_blockram:
-            return GetDescriptorHandlerDistributed(self.descriptors, max_packet_length=self._max_packet_size)
+            return GetDescriptorHandlerDistributed(all_descriptors, max_packet_length=self._max_packet_size)
 
         # ...but the block handler does not. In this case, first we split the descriptors into two 
         # collections: fixed descriptors (for the ROM) and runtime descriptors. 
@@ -69,7 +108,7 @@ class StandardRequestHandler(ControlRequestHandler):
         # both handlers driving the shared tx stream at the same time.
         fixed_descriptors       = DeviceDescriptorCollection()
         runtime_descriptors     = []
-        for type_number, index, descriptor in self.descriptors:
+        for type_number, index, descriptor in all_descriptors:
             if isinstance(descriptor, bytes):
                 fixed_descriptors.add_descriptor(descriptor, index=index, descriptor_type=type_number)
             else:
@@ -83,7 +122,7 @@ class StandardRequestHandler(ControlRequestHandler):
             handler_mux.add_descriptor_handler(GetDescriptorHandlerDistributed(runtime_descriptors, max_packet_length=self._max_packet_size))
             return handler_mux
         else:
-            return GetDescriptorHandlerBlock(self.descriptors, max_packet_length=self._max_packet_size)
+            return GetDescriptorHandlerBlock(fixed_descriptors, max_packet_length=self._max_packet_size)
 
 
     def elaborate(self, platform):
@@ -101,10 +140,24 @@ class StandardRequestHandler(ControlRequestHandler):
         #
         # Handler for Get Descriptor requests; responds with our various fixed descriptors.
         m.submodules.get_descriptor = get_descriptor_handler = self.get_descriptor_handler_submodule()
-        m.d.comb += [
-            get_descriptor_handler.value  .eq(setup.value),
-            get_descriptor_handler.length .eq(setup.length),
-        ]
+        m.d.comb += get_descriptor_handler.length.eq(setup.length)
+
+        # Optional Microsoft OS 1.0 requests, which we serve from our descriptor ROM.
+        with_ms_os10 = self._ms_os10_type is not None
+        ms_os10_request = Signal()
+        if with_ms_os10:
+            m.d.usb += ms_os10_request.eq(
+                (setup.type == USBRequestType.VENDOR) &
+                (setup.request == self._ms_os10_vendor_code) & (
+                    ((setup.recipient == USBRequestRecipient.DEVICE)    & (setup.index == 4)) |
+                    ((setup.recipient == USBRequestRecipient.INTERFACE) & (setup.index == 5)))
+            )
+            with m.If(ms_os10_request):
+                m.d.comb += get_descriptor_handler.value.eq(Cat(setup.index == 5, Const(0, 7), Const(self._ms_os10_type, 8)))
+            with m.Else():
+                m.d.comb += get_descriptor_handler.value.eq(setup.value)
+        else:
+            m.d.comb += get_descriptor_handler.value.eq(setup.value)
 
         # Handler for various small-constant-response requests (GET_CONFIGURATION, GET_STATUS).
         m.submodules.transmitter = transmitter = \
@@ -134,10 +187,10 @@ class StandardRequestHandler(ControlRequestHandler):
         #
         # Handlers.
         #
-        with m.If(type_standard):
+        with m.If(type_standard | ms_os10_request):
 
             # Only handle setup packet if not blacklisted
-            m.d.comb += interface.claim.eq(~blacklisted)
+            m.d.comb += interface.claim.eq(ms_os10_request | ~blacklisted)
 
             with m.FSM(domain="usb"):
 
@@ -155,7 +208,11 @@ class StandardRequestHandler(ControlRequestHandler):
                     # If we've received a new setup packet, handle it.
                     with m.If(received):
 
-                        with m.If(~blacklisted):
+                        # Microsoft OS 1.0 descriptor requests are served like GET_DESCRIPTOR.
+                        with m.If(ms_os10_request):
+                            m.next = 'GET_DESCRIPTOR'
+
+                        with m.Elif(~blacklisted):
 
                             # Select which standard packet we're going to handler.
                             with m.Switch(setup.request):
@@ -169,7 +226,14 @@ class StandardRequestHandler(ControlRequestHandler):
                                 with m.Case(USBStandardRequests.SET_CONFIGURATION):
                                     m.next = 'SET_CONFIGURATION'
                                 with m.Case(USBStandardRequests.GET_DESCRIPTOR):
-                                    m.next = 'GET_DESCRIPTOR'
+                                    # The type holding the Microsoft descriptors isn't readable directly.
+                                    if with_ms_os10:
+                                        with m.If(setup.value[8:16] == self._ms_os10_type):
+                                            m.next = 'UNHANDLED'
+                                        with m.Else():
+                                            m.next = 'GET_DESCRIPTOR'
+                                    else:
+                                        m.next = 'GET_DESCRIPTOR'
                                 with m.Case(USBStandardRequests.GET_CONFIGURATION):
                                     m.next = 'GET_CONFIGURATION'
                                 with m.Default():

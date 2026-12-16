@@ -365,3 +365,64 @@ class MicrosoftOS10DescriptorTest(USBDeviceTest):
         handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE, value=0, index=4, length=255)
         self.assertEqual(handshake, USBPacketID.ACK)
         self.assertEqual(bytes(data), self.compat_id_descriptor())
+
+
+class MicrosoftOS10RomDescriptorTest(MicrosoftOS10DescriptorTest):
+    """ :meta private: Microsoft OS 1.0 descriptors served from the standard descriptor ROM. """
+
+    def provision_dut(self, dut):
+        from usb_protocol.emitters.descriptors.microsoft10 import MicrosoftOS10DescriptorCollection
+        from usb_protocol.types.descriptors.microsoft10 import RegistryTypes
+
+        descriptors = DeviceDescriptorCollection()
+        with descriptors.DeviceDescriptor() as d:
+            d.idVendor = 0x1209; d.idProduct = 0x0001; d.bNumConfigurations = 1
+        with descriptors.ConfigurationDescriptor() as c:
+            with c.InterfaceDescriptor() as i:
+                i.bInterfaceNumber = 0
+        self.descriptors = descriptors
+
+        self.msft = msft = MicrosoftOS10DescriptorCollection()
+        with msft.ExtendedCompatIDDescriptor() as d:
+            for n, compat in enumerate(['WINUSB', 'RNDIS', 'MTP']):
+                with d.Function() as f:
+                    f.bFirstInterfaceNumber = n
+                    f.compatibleID          = compat
+        with msft.ExtendedPropertiesDescriptor() as d:
+            with d.Property() as p:
+                p.dwPropertyDataType = RegistryTypes.REG_SZ
+                p.PropertyName       = "DeviceInterfaceGUID"
+                p.PropertyData       = "{88bae032-5a81-49f0-bc3d-a4ff138216d6}"
+
+        dut.add_standard_control_endpoint(descriptors,
+            ms_os10_descriptors=msft, ms_os10_vendor_code=self.VENDOR_CODE)
+
+    @usb_domain_test_case
+    def test_missing_descriptor_stalls(self):
+        # Both descriptors exist here: check the extended properties one instead...
+        descriptor = dict(self.msft)[5]
+        self.assertGreater(len(descriptor), 64)
+        for length in [len(descriptor), 10, 128]:
+            handshake, data = yield from self.control_request_in(0xC1, self.VENDOR_CODE, value=0, index=5, length=length)
+            self.assertEqual(handshake, USBPacketID.ACK)
+            self.assertEqual(bytes(data), descriptor[:length])
+
+        # ... and that other vendor requests are still left unhandled (stalled).
+        handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE, value=0, index=6, length=64)
+        self.assertEqual(handshake, USBPacketID.STALL)
+        handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE + 1, value=0, index=4, length=64)
+        self.assertEqual(handshake, USBPacketID.STALL)
+
+    @usb_domain_test_case
+    def test_hidden_descriptor_type(self):
+        # The descriptor type used internally for the Microsoft descriptors must not be readable
+        # through a standard GET_DESCRIPTOR request.
+        for descriptor_type in (4, 5):
+            handshake, data = yield from self.get_descriptor(descriptor_type, index=0, length=255)
+            self.assertEqual(handshake, USBPacketID.STALL)
+
+        # Standard descriptors are still served normally.
+        descriptor = self.descriptors.get_descriptor_bytes(DescriptorTypes.DEVICE)
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.DEVICE, length=len(descriptor))
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), descriptor)
