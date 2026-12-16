@@ -89,11 +89,14 @@ class GetDescriptorHandlerDistributed(Elaboratable):
         #
         # Note that this doesn't take into account the length of the actual data to be sent; this is handled
         # in the stream generator.
+        #
+        # This is registered (as in GetDescriptorHandlerBlock): `length` comes from the SETUP packet and
+        # `start_position` only changes on an ACK, both well ahead of the next `start` strobe.
         words_remaining = self.length - self.start_position
         with m.If(words_remaining <= self._max_packet_length):
-            m.d.comb += length.eq(words_remaining)
+            m.d.usb += length.eq(words_remaining)
         with m.Else():
-            m.d.comb += length.eq(self._max_packet_length)
+            m.d.usb += length.eq(self._max_packet_length)
 
 
         #
@@ -121,21 +124,32 @@ class GetDescriptorHandlerDistributed(Elaboratable):
         # Connect up each of our generators.
         #
 
-        with m.Switch(self.value):
+        # The descriptor selection is registered: `value` comes from the SETUP packet, and is stable
+        # long before `start` is strobed. This keeps the value decoding off the tx data path.
+        selected = {}
+        for key in descriptor_generators:
+            type_number, index = key
+            selected[key] = Signal(name=f"selected_{len(selected)}")
+            m.d.usb += selected[key].eq(self.value == (type_number << 8 | index))
 
-            # Generate a conditional interconnect for each of our items.
-            for (type_number, index), generator in descriptor_generators.items():
+        any_selected = Cat(selected.values()).any()
 
-                # If the value matches the given type number...
-                with m.Case(type_number << 8 | index):
+        # Generate a conditional interconnect for each of our items.
+        conditional = m.If
+        for key, generator in descriptor_generators.items():
 
-                    # ... connect the relevant generator to our output.
-                    m.d.comb += generator.stream  .attach(self.tx)
-                    m.d.usb += generator.start    .eq(self.start),
+            # If the value matches the given type number...
+            with conditional(selected[key]):
 
-            # If none of our descriptors match, stall any request that comes in.
-            with m.Default():
-                m.d.comb += self.stall.eq(self.start)
+                # ... connect the relevant generator to our output.
+                m.d.comb += generator.stream  .attach(self.tx)
+                m.d.usb += generator.start    .eq(self.start),
+
+            conditional = m.Elif
+
+        # If none of our descriptors match, stall any request that comes in.
+        with m.If(~any_selected):
+            m.d.comb += self.stall.eq(self.start)
 
 
         return m
@@ -411,17 +425,20 @@ class GetDescriptorHandlerBlock(Elaboratable):
         # this is required for descriptors length multiple of the maximum packet size.
         # Like this we do not overflow our position and are able to send a ZLP on the next request.
         position_in_stream = Signal(range(descriptor_max_length + 1))
-        bytes_sent = Signal.like(length)
+        # Down-counter of bytes left to send in the current packet; loaded from `length` before sending.
+        bytes_left = Signal.like(length)
 
         # Registers that store descriptor length and data base address.
-        descriptor_length = Signal(16)
+        # Index of the last byte of our descriptor (i.e. its length minus one).
+        descriptor_last = Signal(16)
         descriptor_data_base_address = Signal(rom_read_port.addr.width)
 
         # Track when we're on the first and last packet.
         on_first_packet = position_in_stream == self.start_position
+        # (Both terms are simple comparisons against registers, to keep this off the ROM address path.)
         on_last_packet = \
-            (position_in_stream == (descriptor_length - 1)) | \
-            (bytes_sent + 1 >= length)
+            (position_in_stream == descriptor_last) | \
+            (bytes_left <= 1)
 
         #
         # Core transmit logic.
@@ -432,10 +449,7 @@ class GetDescriptorHandlerBlock(Elaboratable):
             # IDLE -- we're currently waiting to send a descriptor.
             with m.State('IDLE'):
 
-                # Reset our data-sent count...
-                m.d.sync += bytes_sent.eq(0)
-
-                # ... and always prepare to read whatever descriptor type is requested.
+                # Always prepare to read whatever descriptor type is requested.
                 m.d.comb += rom_read_port.addr.eq(type_number)
 
                 # Once we have a request to start transmitting...
@@ -484,9 +498,10 @@ class GetDescriptorHandlerBlock(Elaboratable):
 
                 # If the requested type is greater than the maximum type number the ROM encodes,
                 # stall the request and return to idle.
+                # (The STALL itself is issued from a separate state, keeping the ROM output off the
+                # handshake path.)
                 with m.If(descr_idx >= rom_element_count):
-                    m.d.comb += self.stall.eq(1)
-                    m.next = "IDLE"
+                    m.next = "STALL"
 
                 # Otherwise, look up the type data in the ROM; and then move on to finding the descriptor itself.
                 with m.Else():
@@ -503,14 +518,12 @@ class GetDescriptorHandlerBlock(Elaboratable):
             # descriptor pointer.
             with m.State('LOOKUP_DESCRIPTOR'):
 
-                # Point our descriptor at the first word in our descriptor, offset by our current position
-                # in the stream...
-                m.d.comb += rom_read_port.addr.eq((rom_read_port.data + position_in_stream) >> 2)
-
-                # ... and register the position and shape of our descriptor in memory.
+                # Register the position and shape of our descriptor in memory. The first data word is
+                # fetched in FETCH_DESCRIPTOR, from these registers, rather than computing the ROM address
+                # directly from the ROM output.
                 m.d.sync += [
                     descriptor_data_base_address  .eq(rom_element_pointer),
-                    descriptor_length             .eq(rom_element_count),
+                    descriptor_last               .eq(rom_element_count - 1),
                 ]
 
                 # Our current position may point out of bounds in case our descriptor length is a multiple
@@ -519,7 +532,20 @@ class GetDescriptorHandlerBlock(Elaboratable):
                 with m.If(position_in_stream >= rom_element_count):
                     m.next = 'SEND_ZLP'
                 with m.Else():
-                    m.next = 'SEND_DESCRIPTOR'
+                    m.next = 'FETCH_DESCRIPTOR'
+
+
+            # FETCH_DESCRIPTOR -- point the ROM at the first word we'll send.
+            with m.State('FETCH_DESCRIPTOR'):
+                m.d.comb += rom_read_port.addr.eq(descriptor_data_base_address + (position_in_stream >> 2))
+                m.d.sync += bytes_left.eq(length)
+                m.next = 'SEND_DESCRIPTOR'
+
+
+            # STALL -- the requested descriptor doesn't exist; stall the request.
+            with m.State('STALL'):
+                m.d.comb += self.stall.eq(1)
+                m.next = 'IDLE'
 
 
             # SEND_DESCRIPTOR -- we finally are actively streaming our descriptor; which we'll complete until
@@ -547,17 +573,14 @@ class GetDescriptorHandlerBlock(Elaboratable):
                     with m.If(~on_last_packet):
                         m.d.sync += [
                             position_in_stream  .eq(position_in_stream + 1),
-                            bytes_sent          .eq(bytes_sent + 1),
+                            bytes_left          .eq(bytes_left - 1),
                         ]
                         m.d.comb += rom_read_port.addr.eq(descriptor_data_base_address+(position_in_stream + 1).bit_select(2, position_in_stream.width - 2)),
 
                     # Otherwise, we've finished! Return to IDLE.
                     with m.Else():
                         # Reset some values, might not be really required
-                        m.d.sync += [
-                            descriptor_length             .eq(0),
-                            descriptor_data_base_address  .eq(0)
-                        ]
+                        m.d.sync += descriptor_data_base_address.eq(0)
                         m.next = 'IDLE'
 
             # SEND_ZLP -- we've had an empty descriptor request, or a request that ended on a packet boundary.
