@@ -62,15 +62,19 @@ class StandardRequestHandler(ControlRequestHandler):
 
         # ...but the block handler does not. In this case, first we split the descriptors into two 
         # collections: fixed descriptors (for the ROM) and runtime descriptors. 
+        #
+        # Note: the runtime descriptors are kept as a plain list rather than a DeviceDescriptorCollection.
+        # Iterating a DeviceDescriptorCollection automatically adds a language (STRING 0) descriptor;
+        # doing so here would create a second STRING 0 responder alongside the one in the ROM, with
+        # both handlers driving the shared tx stream at the same time.
         fixed_descriptors       = DeviceDescriptorCollection()
-        runtime_descriptors     = DeviceDescriptorCollection()
-        has_runtime_descriptors = False
+        runtime_descriptors     = []
         for type_number, index, descriptor in self.descriptors:
             if isinstance(descriptor, bytes):
                 fixed_descriptors.add_descriptor(descriptor, index=index, descriptor_type=type_number)
             else:
-                runtime_descriptors.add_descriptor(descriptor, index=index, descriptor_type=type_number)
-                has_runtime_descriptors = True
+                runtime_descriptors.append((type_number, index, descriptor))
+        has_runtime_descriptors = bool(runtime_descriptors)
 
         # If there are runtime descriptors, we add a get descriptor multiplexer and a distributed handler.
         if has_runtime_descriptors:
