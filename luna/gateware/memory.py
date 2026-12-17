@@ -109,7 +109,7 @@ class TransactionalizedFIFO(Elaboratable):
         # Core internal "backing store".
         #
         memory = Memory(width=self.width, depth=self.depth + 1, name=self.name)
-        m.submodules.read_port  = read_port  = memory.read_port()
+        m.submodules.read_port  = read_port  = memory.read_port(transparent=False)
         m.submodules.write_port = write_port = memory.write_port()
 
         # Always connect up our memory's data/en ports to ours.
@@ -133,11 +133,19 @@ class TransactionalizedFIFO(Elaboratable):
 
         # Compute the location for the next write, accounting for wraparound. We'll not assume a binary-sized
         # buffer; so we'll compute the wraparound manually.
+        # When our backing store is binary-sized (depth + 1 == 2**n), pointers wrap naturally; we skip
+        # the explicit wraparound comparisons, which keeps them off the full/space-available paths.
+        binary_sized            = (self.depth + 1) & self.depth == 0
+        pointer_width           = len(current_write_pointer)
+
         next_write_pointer      = Signal.like(current_write_pointer)
-        with m.If(current_write_pointer == self.depth):
-            m.d.comb += next_write_pointer.eq(0)
-        with m.Else():
-            m.d.comb += next_write_pointer.eq(current_write_pointer + 1)
+        if binary_sized:
+            m.d.comb += next_write_pointer.eq((current_write_pointer + 1)[:pointer_width])
+        else:
+            with m.If(current_write_pointer == self.depth):
+                m.d.comb += next_write_pointer.eq(0)
+            with m.Else():
+                m.d.comb += next_write_pointer.eq(current_write_pointer + 1)
 
 
         # If we're writing to the fifo, update our current write position.
@@ -166,10 +174,13 @@ class TransactionalizedFIFO(Elaboratable):
         # Compute the location for the next read, accounting for wraparound. We'll not assume a binary-sized
         # buffer; so we'll compute the wraparound manually.
         next_read_pointer      = Signal.like(current_read_pointer)
-        with m.If(current_read_pointer == self.depth):
-            m.d.comb += next_read_pointer.eq(0)
-        with m.Else():
-            m.d.comb += next_read_pointer.eq(current_read_pointer + 1)
+        if binary_sized:
+            m.d.comb += next_read_pointer.eq((current_read_pointer + 1)[:pointer_width])
+        else:
+            with m.If(current_read_pointer == self.depth):
+                m.d.comb += next_read_pointer.eq(0)
+            with m.Else():
+                m.d.comb += next_read_pointer.eq(current_read_pointer + 1)
 
 
         # Our memory always takes a single cycle to provide its read output; so we'll update its address
@@ -200,17 +211,42 @@ class TransactionalizedFIFO(Elaboratable):
 
         # Our FIFO is empty if our read and write pointers are in the same. We'll use the current
         # read position (which leads ahead) and the committed write position (which lags behind).
-        m.d.comb += self.empty.eq(current_read_pointer == committed_write_pointer)
+        #
+        # This is registered: we compare the values both pointers will take on the next cycle. This
+        # keeps the comparator off the path from our pointers into the memory's read address.
+        next_committed_write_pointer = Signal.like(committed_write_pointer)
+        next_current_read_pointer    = Signal.like(current_read_pointer)
+
+        with m.If(self.write_commit):
+            m.d.comb += next_committed_write_pointer.eq(current_write_pointer)
+        with m.Else():
+            m.d.comb += next_committed_write_pointer.eq(committed_write_pointer)
+
+        with m.If(self.read_discard):
+            m.d.comb += next_current_read_pointer.eq(committed_read_pointer)
+        with m.Elif(self.read_en & ~self.empty):
+            m.d.comb += next_current_read_pointer.eq(next_read_pointer)
+        with m.Else():
+            m.d.comb += next_current_read_pointer.eq(current_read_pointer)
+
+        empty = Signal(reset=1)
+        m.d.sync += empty.eq(next_current_read_pointer == next_committed_write_pointer)
+        m.d.comb += self.empty.eq(empty)
 
         # For our space available, we'll use the current write position (which leads ahead) and our committed
         # read position (which lags behind). This yields two cases: one where the buffer isn't wrapped around,
         # and one where it is.
-        with m.If(self.full):
-            m.d.comb += self.space_available.eq(0)
-        with m.Elif(committed_read_pointer <= current_write_pointer):
-            m.d.comb += self.space_available.eq(self.depth - (current_write_pointer - committed_read_pointer))
-        with m.Else():
-            m.d.comb += self.space_available.eq(committed_read_pointer - current_write_pointer - 1)
+        if binary_sized:
+            # Modulo 2**n, both cases collapse into a single subtraction; and it naturally yields zero
+            # when the FIFO is full.
+            m.d.comb += self.space_available.eq((committed_read_pointer - current_write_pointer - 1)[:pointer_width])
+        else:
+            with m.If(self.full):
+                m.d.comb += self.space_available.eq(0)
+            with m.Elif(committed_read_pointer <= current_write_pointer):
+                m.d.comb += self.space_available.eq(self.depth - (current_write_pointer - committed_read_pointer))
+            with m.Else():
+                m.d.comb += self.space_available.eq(committed_read_pointer - current_write_pointer - 1)
 
         # Our FIFO is full if we don't have any space available.
         m.d.comb += self.full.eq(next_write_pointer == committed_read_pointer)

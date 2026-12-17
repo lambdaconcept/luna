@@ -361,14 +361,22 @@ class USBStreamOutEndpoint(Elaboratable):
         targeting_endpoint       = endpoint_number_matches & tokenizer.is_out
 
         expected_pid_match       = (interface.rx_pid_toggle == expected_data_toggle)
-        sufficient_space         = (fifo.space_available >= self._max_packet_size)
+
+        # Registered: only used to answer PING tokens, during which no data is written to the FIFO;
+        # a one-cycle-old value can only under-estimate the space (reads only free space up).
+        sufficient_space         = Signal()
+        m.d.usb += sufficient_space.eq(fifo.space_available >= self._max_packet_size)
 
         ping_response_requested  = endpoint_number_matches & tokenizer.is_ping & tokenizer.ready_for_response
         data_response_requested  = targeting_endpoint & tokenizer.is_out & interface.rx_ready_for_response
 
         okay_to_receive          = targeting_endpoint & expected_pid_match
         data_is_lost             = okay_to_receive & rx.next & rx.valid & fifo.full
-        data_accepted            = okay_to_receive & ~data_is_lost & ~overflow
+        # Note: `data_is_lost` only fires while receiving payload bytes (rx.next), which never coincides
+        # with rx_ready_for_response; and any loss latches `overflow` on the following cycle. We therefore
+        # only check the registered `overflow` flag here, keeping the FIFO-full comparator off the
+        # handshake path.
+        data_accepted            = okay_to_receive & ~overflow
         should_skip              = targeting_endpoint & ~expected_pid_match
 
         full_packet              = rx_cnt == self._max_packet_size - 1

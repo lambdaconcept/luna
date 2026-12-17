@@ -217,3 +217,212 @@ class LongDescriptorTest(USBDeviceTest):
             self.assertEqual(handshake, USBPacketID.ACK)
             self.assertEqual(bytes(data), descriptor[0:request_length])
             self.assertEqual(len(data), request_length)
+
+
+class RuntimeDescriptorTest(USBDeviceTest):
+    """ :meta private:
+
+    Device mixing ROM descriptors with a runtime (gateware-generated) descriptor;
+    exercises the GetDescriptorHandlerMux path.
+    """
+
+    FRAGMENT_UNDER_TEST = USBDevice
+    FRAGMENT_ARGUMENTS = {'handle_clocking': False}
+
+    SERIAL = "RT42"
+
+    def initialize_signals(self):
+        yield self.utmi.line_state.eq(0b01)
+        yield self.dut.connect.eq(1)
+        yield self.utmi.tx_ready.eq(1)
+
+    def provision_dut(self, dut):
+        from luna.gateware.usb.usb2.descriptor import USBDescriptorStreamGenerator
+
+        serial = self.SERIAL
+        class RuntimeSerial(USBDescriptorStreamGenerator):
+            def __init__(self):
+                payload = serial.encode("utf-16-le")
+                super().__init__(bytes([2 + len(payload), 0x03]) + payload)
+
+        self.descriptors = descriptors = DeviceDescriptorCollection()
+
+        with descriptors.DeviceDescriptor() as d:
+            d.idVendor           = 0x1209
+            d.idProduct          = 0x0001
+            d.iManufacturer      = "LUNA"
+            d.iProduct           = "Test Device"
+            d.bNumConfigurations = 1
+
+        with descriptors.ConfigurationDescriptor() as c:
+            with c.InterfaceDescriptor() as i:
+                i.bInterfaceNumber = 0
+
+        descriptors.add_descriptor(RuntimeSerial, index=3, descriptor_type=DescriptorTypes.STRING)
+        dut.add_standard_control_endpoint(descriptors)
+
+    @usb_domain_test_case
+    def test_language_descriptor(self):
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.STRING, index=0, length=255)
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), b"\x04\x03\x09\x04")
+
+    @usb_domain_test_case
+    def test_runtime_descriptor(self):
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.STRING, index=3, length=255)
+        self.assertEqual(handshake, USBPacketID.ACK)
+        payload = self.SERIAL.encode("utf-16-le")
+        self.assertEqual(bytes(data), bytes([2 + len(payload), 0x03]) + payload)
+
+    @usb_domain_test_case
+    def test_rom_descriptor(self):
+        descriptor = self.descriptors.get_descriptor_bytes(DescriptorTypes.DEVICE)
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.DEVICE, length=len(descriptor))
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), descriptor)
+
+    @usb_domain_test_case
+    def test_missing_descriptor_stalls(self):
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.STRING, index=7, length=255)
+        self.assertEqual(handshake, USBPacketID.STALL)
+
+        # The device should still answer normally afterwards.
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.STRING, index=0, length=255)
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), b"\x04\x03\x09\x04")
+
+
+class MissingDescriptorTest(LongDescriptorTest):
+    """ :meta private: ROM-only device; requests for absent descriptors must STALL. """
+
+    @usb_domain_test_case
+    def test_missing_descriptor_stalls(self):
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.STRING, index=9, length=255)
+        self.assertEqual(handshake, USBPacketID.STALL)
+        handshake, data = yield from self.get_descriptor(0x2A, index=0, length=255)
+        self.assertEqual(handshake, USBPacketID.STALL)
+
+        descriptor = self.descriptors.get_descriptor_bytes(DescriptorTypes.DEVICE)
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.DEVICE, length=len(descriptor))
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), descriptor)
+
+
+class MicrosoftOS10DescriptorTest(USBDeviceTest):
+    """ :meta private: Microsoft OS 1.0 descriptor ROM handler. """
+
+    FRAGMENT_UNDER_TEST = USBDevice
+    FRAGMENT_ARGUMENTS = {'handle_clocking': False}
+
+    VENDOR_CODE = 0xEE
+
+    def initialize_signals(self):
+        yield self.utmi.line_state.eq(0b01)
+        yield self.dut.connect.eq(1)
+        yield self.utmi.tx_ready.eq(1)
+
+    def provision_dut(self, dut):
+        from usb_protocol.emitters.descriptors.microsoft10 import MicrosoftOS10DescriptorCollection
+        from luna.gateware.usb.request.windows import MicrosoftOS10RequestHandler
+
+        descriptors = DeviceDescriptorCollection()
+        with descriptors.DeviceDescriptor() as d:
+            d.idVendor = 0x1209; d.idProduct = 0x0001; d.bNumConfigurations = 1
+        with descriptors.ConfigurationDescriptor() as c:
+            with c.InterfaceDescriptor() as i:
+                i.bInterfaceNumber = 0
+
+        self.msft = msft = MicrosoftOS10DescriptorCollection()
+        with msft.ExtendedCompatIDDescriptor() as d:
+            # Three function sections: 88 bytes, i.e. more than one 64-byte packet.
+            for n, compat in enumerate(['WINUSB', 'RNDIS', 'MTP']):
+                with d.Function() as f:
+                    f.bFirstInterfaceNumber = n
+                    f.compatibleID          = compat
+
+        control_ep = dut.add_standard_control_endpoint(descriptors)
+        control_ep.add_request_handler(MicrosoftOS10RequestHandler(msft, request_code=self.VENDOR_CODE))
+
+    def compat_id_descriptor(self):
+        return dict(self.msft)[4]
+
+    @usb_domain_test_case
+    def test_compat_id_descriptor(self):
+        descriptor = self.compat_id_descriptor()
+        self.assertGreater(len(descriptor), 64)
+
+        for length in [len(descriptor), 16, 64, 255]:
+            handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE, value=0, index=4, length=length)
+            self.assertEqual(handshake, USBPacketID.ACK)
+            self.assertEqual(bytes(data), descriptor[:length], f"length={length} got {len(data)} bytes")
+
+    @usb_domain_test_case
+    def test_missing_descriptor_stalls(self):
+        # No extended properties descriptor (index 5) was provided.
+        handshake, data = yield from self.control_request_in(0xC1, self.VENDOR_CODE, value=0, index=5, length=64)
+        self.assertEqual(handshake, USBPacketID.STALL)
+
+        handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE, value=0, index=4, length=255)
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), self.compat_id_descriptor())
+
+
+class MicrosoftOS10RomDescriptorTest(MicrosoftOS10DescriptorTest):
+    """ :meta private: Microsoft OS 1.0 descriptors served from the standard descriptor ROM. """
+
+    def provision_dut(self, dut):
+        from usb_protocol.emitters.descriptors.microsoft10 import MicrosoftOS10DescriptorCollection
+        from usb_protocol.types.descriptors.microsoft10 import RegistryTypes
+
+        descriptors = DeviceDescriptorCollection()
+        with descriptors.DeviceDescriptor() as d:
+            d.idVendor = 0x1209; d.idProduct = 0x0001; d.bNumConfigurations = 1
+        with descriptors.ConfigurationDescriptor() as c:
+            with c.InterfaceDescriptor() as i:
+                i.bInterfaceNumber = 0
+        self.descriptors = descriptors
+
+        self.msft = msft = MicrosoftOS10DescriptorCollection()
+        with msft.ExtendedCompatIDDescriptor() as d:
+            for n, compat in enumerate(['WINUSB', 'RNDIS', 'MTP']):
+                with d.Function() as f:
+                    f.bFirstInterfaceNumber = n
+                    f.compatibleID          = compat
+        with msft.ExtendedPropertiesDescriptor() as d:
+            with d.Property() as p:
+                p.dwPropertyDataType = RegistryTypes.REG_SZ
+                p.PropertyName       = "DeviceInterfaceGUID"
+                p.PropertyData       = "{88bae032-5a81-49f0-bc3d-a4ff138216d6}"
+
+        dut.add_standard_control_endpoint(descriptors,
+            ms_os10_descriptors=msft, ms_os10_vendor_code=self.VENDOR_CODE)
+
+    @usb_domain_test_case
+    def test_missing_descriptor_stalls(self):
+        # Both descriptors exist here: check the extended properties one instead...
+        descriptor = dict(self.msft)[5]
+        self.assertGreater(len(descriptor), 64)
+        for length in [len(descriptor), 10, 128]:
+            handshake, data = yield from self.control_request_in(0xC1, self.VENDOR_CODE, value=0, index=5, length=length)
+            self.assertEqual(handshake, USBPacketID.ACK)
+            self.assertEqual(bytes(data), descriptor[:length])
+
+        # ... and that other vendor requests are still left unhandled (stalled).
+        handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE, value=0, index=6, length=64)
+        self.assertEqual(handshake, USBPacketID.STALL)
+        handshake, data = yield from self.control_request_in(0xC0, self.VENDOR_CODE + 1, value=0, index=4, length=64)
+        self.assertEqual(handshake, USBPacketID.STALL)
+
+    @usb_domain_test_case
+    def test_hidden_descriptor_type(self):
+        # The descriptor type used internally for the Microsoft descriptors must not be readable
+        # through a standard GET_DESCRIPTOR request.
+        for descriptor_type in (4, 5):
+            handshake, data = yield from self.get_descriptor(descriptor_type, index=0, length=255)
+            self.assertEqual(handshake, USBPacketID.STALL)
+
+        # Standard descriptors are still served normally.
+        descriptor = self.descriptors.get_descriptor_bytes(DescriptorTypes.DEVICE)
+        handshake, data = yield from self.get_descriptor(DescriptorTypes.DEVICE, length=len(descriptor))
+        self.assertEqual(handshake, USBPacketID.ACK)
+        self.assertEqual(bytes(data), descriptor)
