@@ -155,7 +155,7 @@ class USBInTransferManager(Elaboratable):
         # We'll create two buffers; so we can fill one as we empty the other.
         buffer = Array(Memory(width=8, depth=self._max_packet_size, name=f"transmit_buffer_{i}") for i in range(2))
         buffer_write_ports = Array(buffer[i].write_port(domain="usb") for i in range(2))
-        buffer_read_ports  = Array(buffer[i].read_port(domain="usb") for i in range(2))
+        buffer_read_ports  = Array(buffer[i].read_port(domain="usb", transparent=False) for i in range(2))
 
         m.submodules.read_port_0,  m.submodules.read_port_1  = buffer_read_ports
         m.submodules.write_port_0, m.submodules.write_port_1 = buffer_write_ports

@@ -109,7 +109,7 @@ class TransactionalizedFIFO(Elaboratable):
         # Core internal "backing store".
         #
         memory = Memory(width=self.width, depth=self.depth + 1, name=self.name)
-        m.submodules.read_port  = read_port  = memory.read_port()
+        m.submodules.read_port  = read_port  = memory.read_port(transparent=False)
         m.submodules.write_port = write_port = memory.write_port()
 
         # Always connect up our memory's data/en ports to ours.
